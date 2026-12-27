@@ -1,8 +1,12 @@
 package com.tech.ares.service;
 
+import com.tech.ares.aws.AwsSsmService;
+import com.tech.ares.aws.command.SsmCommandService;
+import com.tech.ares.aws.exception.AwsSsmException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import tools.jackson.databind.json.JsonMapper;
+import software.amazon.awssdk.core.exception.SdkClientException;
 import software.amazon.awssdk.services.ssm.SsmClient;
 import software.amazon.awssdk.services.ssm.model.Command;
 import software.amazon.awssdk.services.ssm.model.CreateActivationRequest;
@@ -27,6 +31,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -36,11 +41,13 @@ class SsmServiceTest {
 
     private SsmClient ssmClient;
     private SsmService ssmService;
+    private SsmCommandService commandService;
 
     @BeforeEach
     void setUp() {
         ssmClient = mock(SsmClient.class);
-        ssmService = new SsmService(ssmClient, JsonMapper.builder().build(), "AresHybridRole", "us-east-1");
+        commandService = new SsmCommandService(ssmClient, JsonMapper.builder().build());
+        ssmService = new AwsSsmService(ssmClient, "AresHybridRole", "us-east-1", commandService);
     }
 
     @Test
@@ -70,7 +77,7 @@ class SsmServiceTest {
     void sendsOnlyTheFixedImportantServicesDocument() {
         AtomicReference<SendCommandRequest> sentRequest = stubSendCommand();
 
-        String commandId = ssmService.sendImportantServicesCheck("mi-0123456789abcdef0");
+        String commandId = commandService.sendImportantServicesCheck("mi-0123456789abcdef0");
 
         assertEquals("command-id", commandId);
         assertEquals("Checker-Check-ImportantServices", sentRequest.get().documentName());
@@ -105,20 +112,20 @@ class SsmServiceTest {
     void sendsValidatedBlockPortParametersAndProtectsSsmPort() {
         AtomicReference<SendCommandRequest> sentRequest = stubSendCommand();
 
-        ssmService.sendBlockPortFix("mi-0123456789abcdef0", 8443, "TCP");
+        commandService.sendBlockPortFix("mi-0123456789abcdef0", 8443, "TCP");
 
         assertEquals("Checker-Fix-BlockPort", sentRequest.get().documentName());
         assertEquals(Map.of("port", List.of("8443"), "protocol", List.of("tcp")), sentRequest.get().parameters());
         assertThrows(IllegalArgumentException.class,
-                () -> ssmService.sendBlockPortFix("mi-0123456789abcdef0", 443, "tcp"));
+                () -> commandService.sendBlockPortFix("mi-0123456789abcdef0", 443, "tcp"));
         assertThrows(IllegalArgumentException.class,
-                () -> ssmService.sendBlockPortFix("mi-0123456789abcdef0", 65_536, "tcp"));
+                () -> commandService.sendBlockPortFix("mi-0123456789abcdef0", 65_536, "tcp"));
     }
 
     @Test
     void rejectsSsmPortBeforeSendingAnyFix() {
         assertThrows(IllegalArgumentException.class,
-                () -> ssmService.sendBlockPortFix("mi-0123456789abcdef0", 443, "tcp"));
+                () -> commandService.sendBlockPortFix("mi-0123456789abcdef0", 443, "tcp"));
 
         verifyNoInteractions(ssmClient);
     }
@@ -133,10 +140,11 @@ class SsmServiceTest {
                         .standardErrorContent("")
                         .build());
 
-        SsmService.CommandResult result = ssmService.waitForCommand("command-id", "mi-0123456789abcdef0");
+        SsmService.CommandResult result = commandService.waitForCommand("command-id", "mi-0123456789abcdef0");
 
         assertTrue(result.success());
         assertEquals("Success", result.status());
+        assertEquals("network.important-services", result.type());
         assertTrue(result.data().isArray());
         assertEquals(0, result.responseCode());
     }
@@ -149,10 +157,22 @@ class SsmServiceTest {
                         .standardOutputContent("{\"schemaVersion\":1,\"success\":")
                         .build());
 
-        SsmService.CommandResult result = ssmService.waitForCommand("command-id", "mi-0123456789abcdef0");
+        SsmService.CommandResult result = commandService.waitForCommand("command-id", "mi-0123456789abcdef0");
 
         assertFalse(result.success());
         assertTrue(result.error().contains("invalid or truncated JSON"));
+    }
+
+    @Test
+    void wrapsSsmCommandErrorsInAwsException() {
+        doThrow(SdkClientException.create("Network unavailable"))
+                .when(ssmClient).sendCommand(org.mockito.ArgumentMatchers.<Consumer<SendCommandRequest.Builder>>any());
+
+        AwsSsmException exception = assertThrows(AwsSsmException.class,
+                () -> commandService.sendImportantServicesCheck("mi-0123456789abcdef0"));
+
+        assertEquals("sendCommand", exception.operation());
+        assertEquals("Network unavailable", exception.getCause().getMessage());
     }
 
     private AtomicReference<SendCommandRequest> stubSendCommand() {

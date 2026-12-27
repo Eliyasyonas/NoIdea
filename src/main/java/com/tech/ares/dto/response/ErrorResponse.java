@@ -1,4 +1,4 @@
 package com.tech.ares.dto.response;
 
-public class ErrorResponse {
+public record ErrorResponse(String code, String message) {
 }

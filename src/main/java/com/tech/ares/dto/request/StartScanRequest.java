@@ -1,4 +1,12 @@
 package com.tech.ares.dto.request;
 
-public class StartScanRequest {
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotEmpty;
+import jakarta.validation.constraints.Size;
+
+import java.util.List;
+
+public record StartScanRequest(
+        @NotEmpty @Size(max = 20) List<@NotBlank @Size(max = 100) String> checkTypes
+) {
 }

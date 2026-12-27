@@ -1,4 +1,6 @@
 package com.tech.ares.dto.response;
 
-public class ServerResponse {
+import java.util.UUID;
+
+public record ServerResponse(UUID serverId, String name, String status) {
 }

@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>Ares Frontend API Integration Guide</title>
+    <style>
+        @page { size: Letter; margin: 0.62in 0.68in; }
+        * { box-sizing: border-box; }
+        body { color: #172033; font: 10pt/1.48 Arial, Helvetica, sans-serif; margin: 0; }
+        h1 { color: #12355b; font-size: 27pt; line-height: 1.15; margin: 0 0 8pt; }
+        h2 { border-bottom: 1px solid #cbd6e2; color: #12355b; font-size: 17pt; margin: 22pt 0 8pt; padding-bottom: 4pt; }
+        h3 { color: #1d527e; font-size: 12pt; margin: 14pt 0 5pt; }
+        p { margin: 5pt 0 8pt; }
+        ul, ol { margin: 4pt 0 9pt; padding-left: 20pt; }
+        li { margin: 2pt 0; }
+        code { background: #edf2f7; border-radius: 2px; font: 9pt Consolas, "Courier New", monospace; padding: 1px 3px; }
+        pre { background: #f2f5f8; border: 1px solid #d5dee8; border-radius: 3px; break-inside: avoid; font: 8pt/1.35 Consolas, "Courier New", monospace; margin: 5pt 0 10pt; padding: 8pt; page-break-inside: avoid; white-space: pre-wrap; overflow-wrap: anywhere; }
+        table { border-collapse: collapse; font-size: 9pt; margin: 7pt 0 12pt; width: 100%; }
+        th, td { border: 1px solid #cbd6e2; padding: 5pt 6pt; text-align: left; vertical-align: top; }
+        th { background: #e7eef5; color: #12355b; }
+        .subtitle { color: #536579; font-size: 13pt; margin-bottom: 14pt; }
+        .banner { background: #eaf3fb; border-left: 4px solid #2672a8; margin: 10pt 0 14pt; padding: 8pt 10pt; }
+        .warning { background: #fff3df; border-left: 4px solid #d58a16; margin: 8pt 0 12pt; padding: 8pt 10pt; }
+        .route { color: #133f67; font: bold 9pt Consolas, "Courier New", monospace; }
+        .muted { color: #5b6878; font-size: 8.5pt; }
+        .keep { break-inside: avoid; page-break-inside: avoid; }
+        .small { font-size: 8.5pt; }
+        tr { break-inside: avoid; page-break-inside: avoid; }
+        thead { display: table-header-group; }
+        @media print { h2, h3 { break-after: avoid; page-break-after: avoid; } }
+    </style>
+</head>
+<body>
+<h1>Ares Frontend API Integration Guide</h1>
+<div class="subtitle">How the browser application communicates with the Ares backend · API v1</div>
+<p class="muted">Prepared from the backend’s current controllers, DTOs, security configuration, and workflow implementation. The deployed host name is environment-specific; configure it in the frontend rather than hard-coding it.</p>
+
+<div class="banner"><strong>Quick summary:</strong> The frontend calls JSON REST endpoints under <code>/api/v1</code>. Server registration is public; subsequent calls are authorized by an HttpOnly cookie. Scans and fixes run asynchronously and must be polled. The browser never needs AWS credentials or calls AWS directly.</div>
+
+<h2>1. Connection and browser requirements</h2>
+<ul>
+    <li><strong>Base URL:</strong> set an environment-specific API base URL, for example <code>https://api.example.com</code>. The backend uses Spring Boot’s default port <code>8080</code> unless deployment changes it.</li>
+    <li><strong>Protocol:</strong> use HTTPS. The access cookie is marked <code>Secure</code>, so browsers do not send it over plain HTTP.</li>
+    <li><strong>Format:</strong> send JSON request bodies with <code>Content-Type: application/json</code>; successful response bodies are JSON (except where an endpoint has no body).</li>
+    <li><strong>Authentication:</strong> no bearer token, API key, username/password, or frontend-managed session token is used. Do not try to read or copy the access cookie from JavaScript; it is HttpOnly.</li>
+    <li><strong>Cookie:</strong> registration sets <code>ARES_SERVER_{serverId}</code> with <code>Path=/api</code>, <code>HttpOnly</code>, <code>Secure</code>, and <code>SameSite=Strict</code>. The browser stores and sends it automatically for matching API requests.</li>
+</ul>
+<div class="warning"><strong>Cross-origin note:</strong> the current backend has no CORS policy configured. The recommended browser setup is a same-origin frontend/API URL, commonly using a frontend development proxy or a production reverse proxy. If the frontend calls a different origin, the backend must be configured for that exact origin with credentialed CORS; the browser request must use <code>credentials: "include"</code>. <code>SameSite=Strict</code> also means a truly cross-site frontend will not send this cookie, even if CORS is enabled.</div>
+
+<h3>Fetch helper pattern</h3>
+<pre>const API_BASE_URL = import.meta.env.VITE_API_BASE_URL;
+
+async function apiRequest(path, options = {}) {
+  const response = await fetch(`${API_BASE_URL}${path}`, {
+    ...options,
+    credentials: "include",
+    headers: {
+      ...(options.body ? { "Content-Type": "application/json" } : {}),
+      ...options.headers,
+    },
+  });
+
+  const body = await response.json().catch(() =&gt; null);
+  if (!response.ok) {
+    throw { status: response.status, ...(body ?? {}) };
+  }
+  return body;
+}</pre>
+<p class="small">For same-origin requests, browser credentials are normally included by default; setting <code>include</code> explicitly also supports a properly configured credentialed cross-origin setup. Never log the registration command or cookie values.</p>
+
+<h2>2. Endpoint overview</h2>
+<table>
+    <thead><tr><th>Method and path</th><th>Purpose</th><th>Success</th><th>Access</th></tr></thead>
+    <tbody>
+    <tr><td class="route">POST /api/v1/servers</td><td>Register a server and establish its browser cookie.</td><td>201 Created</td><td>Public (registration only)</td></tr>
+    <tr><td class="route">GET /api/v1/servers</td><td>List servers accessible through the browser’s valid server cookies.</td><td>200 OK</td><td>Cookie required</td></tr>
+    <tr><td class="route">POST /api/v1/servers/{serverId}/scans</td><td>Queue checks for one server.</td><td>202 Accepted</td><td>Owning server cookie</td></tr>
+    <tr><td class="route">GET /api/v1/scans/{scanId}</td><td>Read scan status, check results, and findings.</td><td>200 OK</td><td>Owning server cookie</td></tr>
+    <tr><td class="route">GET /api/v1/findings/{findingId}</td><td>Read one finding.</td><td>200 OK</td><td>Owning server cookie</td></tr>
+    <tr><td class="route">POST /api/v1/findings/{findingId}/fixes</td><td>Queue an available remediation for a finding.</td><td>202 Accepted</td><td>Owning server cookie</td></tr>
+    <tr><td class="route">GET /api/v1/fixes/{fixId}</td><td>Read fix status and any failure message.</td><td>200 OK</td><td>Owning server cookie</td></tr>
+    </tbody>
+</table>
+<p>Path IDs are UUIDs. Every route except the registration <code>POST</code> requires the cookie belonging to the server that owns the requested resource. A missing, invalid, or non-owning cookie is intentionally treated as a not-found response.</p>
+
+<h2>3. Server registration and listing</h2>
+<div class="keep">
+<h3>Register — <code>POST /api/v1/servers</code></h3>
+<p>Request body (name is required, non-blank, maximum 100 characters):</p>
+<pre>{ "name": "production-ubuntu-01" }</pre>
+<p>Response: <code>201 Created</code>, plus a <code>Set-Cookie</code> response header.</p>
+<pre>{
+  "serverId": "a3b8c83d-a980-40da-a8d1-c426c7c91234",
+  "command": "&lt;one-time Ubuntu registration command&gt;",
+  "expiresAt": "2026-12-28T17:00:00Z"
+}</pre>
+<p>Show the returned command to the operator who will run it on the target Ubuntu machine. It contains a single-use AWS Systems Manager activation credential and has an expiry; treat it as a secret, avoid analytics/logging, and do not persist it in browser storage. Registration creates the server record as pending. The cookie is set by the browser and is not included in the JSON body.</p>
+</div>
+<div class="keep">
+<h3>List accessible servers — <code>GET /api/v1/servers</code></h3>
+<p>Send the registration cookie(s). The response is an array and can be empty:</p>
+<pre>[
+  { "serverId": "a3b8c83d-a980-40da-a8d1-c426c7c91234", "name": "production-ubuntu-01", "status": "online" }
+]</pre>
+<p>Server statuses are <code>pending</code>, <code>online</code>, or <code>offline</code>. This request refreshes status against Systems Manager, so allow for a backend/AWS-dependent response time.</p>
+</div>
+
+<h2>4. Start and read a scan</h2>
+<div class="keep">
+<h3>Start — <code>POST /api/v1/servers/{serverId}/scans</code></h3>
+<p>Request body must contain 1–20 unique, non-blank check type strings (maximum 100 characters each). The only check currently implemented is:</p>
+<pre>{ "checkTypes": ["network.important-services"] }</pre>
+<p>Response: <code>202 Accepted</code>. The work is queued asynchronously; the response is only an identifier, not the result.</p>
+<pre>{ "scanId": "f1554438-f127-4c0f-aacb-6c8f73e21a12" }</pre>
+</div>
+<div class="keep">
+<h3>Poll — <code>GET /api/v1/scans/{scanId}</code></h3>
+<p>Poll the returned scan URL until its status is <code>completed</code>, <code>partial</code>, or <code>failed</code>. A reasonable UI can start around 1–2 seconds between reads and increase the delay while the job remains active.</p>
+<pre>{
+  "scanId": "f1554438-f127-4c0f-aacb-6c8f73e21a12",
+  "serverId": "a3b8c83d-a980-40da-a8d1-c426c7c91234",
+  "status": "completed",
+  "startedAt": "2026-12-27T17:40:00Z",
+  "finishedAt": "2026-12-27T17:40:06Z",
+  "checkResults": [
+    {
+      "checkType": "network.important-services",
+      "status": "completed",
+      "errorMessage": null,
+      "findings": [
+        {
+          "findingId": "11e5bd93-1cde-4e56-a960-c947154b4977",
+          "serviceName": "ssh",
+          "port": 22,
+          "protocol": "tcp",
+          "listenAddress": "0.0.0.0",
+          "blocked": false,
+          "severity": "info",
+          "evidence": "Listening on 0.0.0.0:22/tcp",
+          "availableFixTypes": ["network.block-port"]
+        }
+      ]
+    }
+  ]
+}</pre>
+</div>
+<p><code>startedAt</code> is null while queued; <code>finishedAt</code> is null until terminal. A completed check may have an empty <code>findings</code> array. A failed check has a non-null <code>errorMessage</code>. Overall <code>partial</code> means at least one check completed and at least one failed; <code>failed</code> means none completed.</p>
+
+<h2>5. Finding details and fixes</h2>
+<div class="keep">
+<h3>Read one finding — <code>GET /api/v1/findings/{findingId}</code></h3>
+<p>Returns the same finding object shown inside a scan result. Use <code>availableFixTypes</code> to decide whether to display a remediation action; do not infer availability from severity or port alone.</p>
+</div>
+<div class="keep">
+<h3>Start fix — <code>POST /api/v1/findings/{findingId}/fixes</code></h3>
+<p>Send one fix type that appears in that finding’s <code>availableFixTypes</code>:</p>
+<pre>{ "fixType": "network.block-port" }</pre>
+<p>Response: <code>202 Accepted</code>.</p>
+<pre>{ "fixId": "cd087885-c290-4f13-9ed3-0bdd2c1fe3e1" }</pre>
+<div class="warning"><strong>User confirmation is recommended:</strong> this remediation changes the target machine’s network/firewall state. TCP port 443 is deliberately not offered as a fix because blocking it could disconnect the SSM agent. The backend revalidates the requested fix and safety conditions.</div>
+</div>
+<div class="keep">
+<h3>Poll fix — <code>GET /api/v1/fixes/{fixId}</code></h3>
+<pre>{
+  "fixId": "cd087885-c290-4f13-9ed3-0bdd2c1fe3e1",
+  "findingId": "11e5bd93-1cde-4e56-a960-c947154b4977",
+  "fixType": "network.block-port",
+  "status": "completed",
+  "errorMessage": null
+}</pre>
+<p>Statuses are <code>queued</code>, <code>running</code>, <code>completed</code>, or <code>failed</code>. A failed fix includes an <code>errorMessage</code>. Refresh the finding or start a new scan if the UI needs updated observed state after a successful remediation.</p>
+</div>
+
+<h2>6. Status values and data notes</h2>
+<table>
+    <thead><tr><th>Field</th><th>Possible values / meaning</th></tr></thead>
+    <tbody>
+    <tr><td>Server <code>status</code></td><td><code>pending</code>, <code>online</code>, <code>offline</code></td></tr>
+    <tr><td>Scan <code>status</code></td><td><code>queued</code>, <code>running</code>, <code>completed</code>, <code>partial</code>, <code>failed</code></td></tr>
+    <tr><td>Check result <code>status</code></td><td><code>queued</code>, <code>running</code>, <code>completed</code>, <code>failed</code></td></tr>
+    <tr><td>Fix <code>status</code></td><td><code>queued</code>, <code>running</code>, <code>completed</code>, <code>failed</code></td></tr>
+    <tr><td>Finding <code>severity</code></td><td><code>info</code>, <code>low</code>, <code>medium</code>, <code>high</code>, <code>critical</code></td></tr>
+    <tr><td>Finding <code>protocol</code></td><td><code>tcp</code> or <code>udp</code>; port range is 1–65535</td></tr>
+    <tr><td>Timestamp fields</td><td>ISO-8601 UTC strings (Java <code>Instant</code>); nullable until set</td></tr>
+    </tbody>
+</table>
+<p>All identifiers are UUID strings. Empty collections are JSON arrays, not null. Optional/unset timestamps and error messages may be null. The check/fix type names are stable string identifiers, not enum ordinals.</p>
+
+<h2>7. Errors and frontend behavior</h2>
+<p>Most API errors use this JSON shape:</p>
+<pre>{ "code": "SERVER_OFFLINE", "message": "Server is not online in Systems Manager" }</pre>
+<table>
+    <thead><tr><th>HTTP status</th><th>Typical codes</th><th>Frontend handling</th></tr></thead>
+    <tbody>
+    <tr><td>400 Bad Request</td><td><code>INVALID_REQUEST</code></td><td>Show validation message; do not retry unchanged input. Examples: unknown check, duplicate check type, unavailable fix type, malformed UUID/body.</td></tr>
+    <tr><td>404 Not Found</td><td><code>NOT_FOUND</code></td><td>Resource may not exist, or the current browser cookie may not own it. Avoid revealing whether another server’s resource exists.</td></tr>
+    <tr><td>409 Conflict</td><td><code>SERVER_OFFLINE</code>, <code>JOB_IN_PROGRESS</code></td><td>Explain that the server is offline/unverified or another scan/fix is active; allow refresh and retry after state changes.</td></tr>
+    <tr><td>500 Internal Server Error</td><td><code>INTERNAL_ERROR</code></td><td>Show a generic failure and provide a safe retry action where appropriate.</td></tr>
+    </tbody>
+</table>
+<p>Unauthenticated or non-owning requests are intentionally masked as <code>404 NOT_FOUND</code> by the access filter. Validation exceptions return <code>400</code>; unexpected failures return a generic <code>500</code>. A network error or non-JSON proxy response may not have this error shape, so the client should also handle an unreadable response body.</p>
+
+<h2>8. Recommended UI flow and integration checklist</h2>
+<ol>
+    <li>Register a server; keep the server ID and display the one-time registration command and expiry securely.</li>
+    <li>Wait for the operator to run the command on the target, then refresh <code>GET /api/v1/servers</code> until the server is online.</li>
+    <li>Start a scan; store its scan ID for the current workflow and poll the scan endpoint until terminal.</li>
+    <li>Render findings from the scan response; offer only the fix types in each finding’s <code>availableFixTypes</code>.</li>
+    <li>After explicit confirmation, start a fix and poll its fix endpoint. Refresh the finding or rescan to show current machine state.</li>
+    <li>Use HTTPS and same-site routing; preserve browser cookies, never read them from JavaScript, and never place AWS credentials in frontend code.</li>
+</ol>
+<div class="banner"><strong>Operational constraints:</strong> one scan or fix at a time is allowed per server. The API currently exposes no cancel, delete, pagination, or idempotency-key endpoint. Do not automatically replay a scan/fix <code>POST</code> after a timeout; first determine whether the request was accepted.</div>
+<p class="muted">This guide describes the backend implementation as inspected for API v1. Deployment may add a host URL, TLS termination, or a CORS/reverse-proxy policy; coordinate those settings with the backend operator.</p>
+</body>
+</html>

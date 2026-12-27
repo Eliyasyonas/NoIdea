@@ -8,11 +8,13 @@ import com.tech.ares.entity.CheckResult;
 import com.tech.ares.entity.Finding;
 import com.tech.ares.entity.Scan;
 import com.tech.ares.entity.Server;
+import com.tech.ares.enums.FixStatus;
 import com.tech.ares.enums.ScanStatus;
 import com.tech.ares.enums.ServerStatus;
 import com.tech.ares.exception.ApiException;
 import com.tech.ares.repository.CheckResultRepository;
 import com.tech.ares.repository.FindingRepository;
+import com.tech.ares.repository.FixRepository;
 import com.tech.ares.repository.ScanRepository;
 import com.tech.ares.repository.ServerRepository;
 import org.springframework.http.HttpStatus;
@@ -35,6 +37,7 @@ public class ScanService {
     private final ServerRepository serverRepository;
     private final ServerRegistrationService serverRegistrationService;
     private final ScanRepository scanRepository;
+    private final FixRepository fixRepository;
     private final CheckResultRepository checkResultRepository;
     private final FindingRepository findingRepository;
     private final ScanJobExecutor scanJobExecutor;
@@ -43,6 +46,7 @@ public class ScanService {
     public ScanService(ServerRepository serverRepository,
                        ServerRegistrationService serverRegistrationService,
                        ScanRepository scanRepository,
+                       FixRepository fixRepository,
                        CheckResultRepository checkResultRepository,
                        FindingRepository findingRepository,
                        ScanJobExecutor scanJobExecutor,
@@ -50,6 +54,7 @@ public class ScanService {
         this.serverRepository = serverRepository;
         this.serverRegistrationService = serverRegistrationService;
         this.scanRepository = scanRepository;
+        this.fixRepository = fixRepository;
         this.checkResultRepository = checkResultRepository;
         this.findingRepository = findingRepository;
         this.scanJobExecutor = scanJobExecutor;
@@ -69,6 +74,9 @@ public class ScanService {
 
         if (scanRepository.existsByServerIdAndStatusIn(serverId, ACTIVE_SCAN_STATUSES)) {
             throw new ApiException(HttpStatus.CONFLICT, "JOB_IN_PROGRESS", "A scan is already running for this server");
+        }
+        if (fixRepository.existsByServerIdAndStatusIn(serverId, Set.of(FixStatus.QUEUED, FixStatus.RUNNING))) {
+            throw new ApiException(HttpStatus.CONFLICT, "JOB_IN_PROGRESS", "A fix is already running for this server");
         }
 
         Scan scan = scanRepository.save(new Scan(serverId));

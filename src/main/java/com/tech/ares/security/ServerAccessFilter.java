@@ -111,6 +111,10 @@ public class ServerAccessFilter extends OncePerRequestFilter {
             if (segments.length == 3 && "scans".equals(segments[1])) {
                 return scanRepository.findById(UUID.fromString(segments[2])).map(scan -> scan.getServerId());
             }
+            if (segments.length == 3 && "findings".equals(segments[1])) {
+                return findingRepository.findById(UUID.fromString(segments[2]))
+                        .map(finding -> finding.getServerId());
+            }
             if (segments.length == 4 && "findings".equals(segments[1]) && "fixes".equals(segments[3])) {
                 return findingRepository.findById(UUID.fromString(segments[2])).map(finding -> finding.getServerId());
             }

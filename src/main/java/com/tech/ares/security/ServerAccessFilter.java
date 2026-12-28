@@ -108,6 +108,9 @@ public class ServerAccessFilter extends OncePerRequestFilter {
             if (segments.length == 4 && "servers".equals(segments[1]) && "scans".equals(segments[3])) {
                 return Optional.of(UUID.fromString(segments[2]));
             }
+            if (segments.length == 4 && "servers".equals(segments[1]) && "ai".equals(segments[3])) {
+                return Optional.of(UUID.fromString(segments[2]));
+            }
             if (segments.length == 3 && "scans".equals(segments[1])) {
                 return scanRepository.findById(UUID.fromString(segments[2])).map(scan -> scan.getServerId());
             }

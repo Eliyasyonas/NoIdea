@@ -3,11 +3,19 @@ package com.tech.ares.controller;
 import com.tech.ares.entity.Server;
 import com.tech.ares.entity.Finding;
 import com.tech.ares.enums.Severity;
+import com.tech.ares.ai.AiResponse;
+import com.tech.ares.ai.AiService;
 import com.tech.ares.aws.exception.AwsSsmException;
+import com.tech.ares.entity.CheckResult;
+import com.tech.ares.entity.Scan;
 import com.tech.ares.repository.FindingRepository;
+import com.tech.ares.repository.CheckResultRepository;
+import com.tech.ares.repository.ScanRepository;
 import com.tech.ares.repository.ServerRepository;
 import com.tech.ares.security.ServerAccessTokenService;
 import com.tech.ares.service.SsmService;
+import com.tech.ares.enums.CheckStatus;
+import com.tech.ares.enums.ScanStatus;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -15,6 +23,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.http.MediaType;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
 import tools.jackson.databind.json.JsonMapper;
 import software.amazon.awssdk.core.exception.SdkClientException;
@@ -25,13 +34,19 @@ import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.verify;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.options;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 @SpringBootTest
+@TestPropertySource(properties = "ares.web.allowed-origins=https://frontend.example.test")
 @AutoConfigureMockMvc
 class ScanWorkflowIntegrationTest {
 
@@ -47,10 +62,19 @@ class ScanWorkflowIntegrationTest {
     private FindingRepository findingRepository;
 
     @Autowired
+    private CheckResultRepository checkResultRepository;
+
+    @Autowired
+    private ScanRepository scanRepository;
+
+    @Autowired
     private ServerAccessTokenService tokenService;
 
     @MockitoBean
     private SsmService ssmService;
+
+    @MockitoBean
+    private AiService aiService;
 
     private Server server;
     private String cookieToken;
@@ -58,6 +82,8 @@ class ScanWorkflowIntegrationTest {
     @BeforeEach
     void setUp() {
         findingRepository.deleteAll();
+        checkResultRepository.deleteAll();
+        scanRepository.deleteAll();
         serverRepository.deleteAll();
         cookieToken = tokenService.generateToken();
         server = new Server("scan-test", "activation-id", tokenService.hashToken(cookieToken));
@@ -88,6 +114,96 @@ class ScanWorkflowIntegrationTest {
         mockMvc.perform(get("/api/v1/findings/{findingId}", finding.getFindingId()).cookie(invalidCookie))
                 .andExpect(status().isNotFound())
                 .andExpect(jsonPath("$.code").value("NOT_FOUND"));
+    }
+
+    @Test
+    void sendsAiRequestForServerWithValidCookie() throws Exception {
+        when(aiService.send(org.mockito.ArgumentMatchers.any(), anyString()))
+                .thenReturn(new AiResponse("Review complete"));
+
+        mockMvc.perform(post("/api/v1/servers/{serverId}/ai", server.getServerId())
+                        .cookie(serverCookie())
+                        .header("Origin", "https://frontend.example.test")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"type":"REVIEW","messages":[{"role":"USER","content":"Review these findings"}]}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(header().string("Access-Control-Allow-Origin", "https://frontend.example.test"))
+                .andExpect(header().string("Access-Control-Allow-Credentials", "true"))
+                .andExpect(jsonPath("$.content").value("Review complete"));
+
+        org.mockito.ArgumentCaptor<String> contextCaptor = org.mockito.ArgumentCaptor.forClass(String.class);
+        verify(aiService).send(org.mockito.ArgumentMatchers.any(), contextCaptor.capture());
+        assertTrue(contextCaptor.getValue().contains("Ares is a server-security monitoring and remediation application"));
+        assertTrue(contextCaptor.getValue().contains("No finished scan results are available"));
+    }
+
+    @Test
+    void addsLatestServerScanFindingsToAiBackendContext() throws Exception {
+        Scan scan = new Scan(server.getServerId());
+        scan.finish(ScanStatus.COMPLETED);
+        scan = scanRepository.save(scan);
+        CheckResult checkResult = new CheckResult(scan.getScanId(), CHECK_TYPE);
+        checkResult.finish(CheckStatus.COMPLETED, null);
+        checkResult = checkResultRepository.save(checkResult);
+        findingRepository.save(new Finding(server.getServerId(), scan.getScanId(), checkResult.getCheckResultId(),
+                "ssh", 22, "tcp", "0.0.0.0", false, Severity.HIGH,
+                "Listening on all interfaces", java.util.List.of("network.block-port")));
+        when(aiService.send(org.mockito.ArgumentMatchers.any(), anyString()))
+                .thenReturn(new AiResponse("Scan reviewed"));
+
+        mockMvc.perform(post("/api/v1/servers/{serverId}/ai", server.getServerId())
+                        .cookie(serverCookie())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"type":"REVIEW","messages":[{"role":"USER","content":"Analyze my server"}]}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.content").value("Scan reviewed"));
+
+        org.mockito.ArgumentCaptor<String> contextCaptor = org.mockito.ArgumentCaptor.forClass(String.class);
+        verify(aiService).send(org.mockito.ArgumentMatchers.any(), contextCaptor.capture());
+        assertTrue(contextCaptor.getValue().contains("Latest available scan: status=completed"));
+        assertTrue(contextCaptor.getValue().contains("network.important-services: completed"));
+        assertTrue(contextCaptor.getValue().contains("service=ssh"));
+        assertTrue(contextCaptor.getValue().contains("0.0.0.0:22/tcp"));
+        assertTrue(contextCaptor.getValue().contains("Listening on all interfaces"));
+    }
+
+    @Test
+    void rejectsAiRequestWithoutOwningServerCookie() throws Exception {
+        Cookie invalidCookie = new Cookie(tokenService.cookieName(server.getServerId()), "invalid-token");
+
+        mockMvc.perform(post("/api/v1/servers/{serverId}/ai", server.getServerId())
+                        .cookie(invalidCookie)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"type":"CHAT","messages":[{"role":"USER","content":"Hello"}]}
+                                """))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value("NOT_FOUND"));
+    }
+
+    @Test
+    void allowsCredentialedCorsPreflightFromConfiguredFrontend() throws Exception {
+        mockMvc.perform(options("/api/v1/servers/{serverId}/ai", server.getServerId())
+                        .header("Origin", "https://frontend.example.test")
+                        .header("Access-Control-Request-Method", "POST")
+                        .header("Access-Control-Request-Headers", "content-type"))
+                .andExpect(status().isOk())
+                .andExpect(header().string("Access-Control-Allow-Origin", "https://frontend.example.test"))
+                .andExpect(header().string("Access-Control-Allow-Credentials", "true"));
+    }
+
+    @Test
+    void rejectsCorsPreflightFromUnconfiguredFrontend() throws Exception {
+        mockMvc.perform(options("/api/v1/servers/{serverId}/ai", server.getServerId())
+                        .header("Origin", "https://untrusted.example.test")
+                        .header("Access-Control-Request-Method", "POST")
+                        .header("Access-Control-Request-Headers", "content-type"))
+                .andExpect(status().isForbidden())
+                .andExpect(header().doesNotExist("Access-Control-Allow-Origin"));
     }
 
     @Test

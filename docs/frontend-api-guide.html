@@ -45,7 +45,7 @@
     <li><strong>Authentication:</strong> no bearer token, API key, username/password, or frontend-managed session token is used. Do not try to read or copy the access cookie from JavaScript; it is HttpOnly.</li>
     <li><strong>Cookie:</strong> registration sets <code>ARES_SERVER_{serverId}</code> with <code>Path=/api</code>, <code>HttpOnly</code>, <code>Secure</code>, and <code>SameSite=Strict</code>. The browser stores and sends it automatically for matching API requests.</li>
 </ul>
-<div class="warning"><strong>Cross-origin note:</strong> the current backend has no CORS policy configured. The recommended browser setup is a same-origin frontend/API URL, commonly using a frontend development proxy or a production reverse proxy. If the frontend calls a different origin, the backend must be configured for that exact origin with credentialed CORS; the browser request must use <code>credentials: "include"</code>. <code>SameSite=Strict</code> also means a truly cross-site frontend will not send this cookie, even if CORS is enabled.</div>
+<div class="warning"><strong>Cross-origin note:</strong> same-origin routing or a development/reverse proxy works without CORS setup. For a separate frontend origin, configure the backend environment variable <code>ARES_FRONTEND_ORIGINS</code> with the exact origin(s), comma-separated (for example, <code>https://app.example.com</code>); do not include paths or use <code>*</code>. The backend allows credentialed <code>GET</code>/<code>POST</code> requests from only those origins. Use <code>credentials: "include"</code> in browser requests. The access cookie is <code>SameSite=Strict</code>, so frontend and API must also be same-site; CORS cannot make a cross-site cookie work.</div>
 
 <h3>Fetch helper pattern</h3>
 <pre>const API_BASE_URL = import.meta.env.VITE_API_BASE_URL;
@@ -79,6 +79,7 @@ async function apiRequest(path, options = {}) {
     <tr><td class="route">GET /api/v1/findings/{findingId}</td><td>Read one finding.</td><td>200 OK</td><td>Owning server cookie</td></tr>
     <tr><td class="route">POST /api/v1/findings/{findingId}/fixes</td><td>Queue an available remediation for a finding.</td><td>202 Accepted</td><td>Owning server cookie</td></tr>
     <tr><td class="route">GET /api/v1/fixes/{fixId}</td><td>Read fix status and any failure message.</td><td>200 OK</td><td>Owning server cookie</td></tr>
+    <tr><td class="route">POST /api/v1/servers/{serverId}/ai</td><td>Send chat or review messages to the configured AI provider.</td><td>200 OK</td><td>Owning server cookie</td></tr>
     </tbody>
 </table>
 <p>Path IDs are UUIDs. Every route except the registration <code>POST</code> requires the cookie belonging to the server that owns the requested resource. A missing, invalid, or non-owning cookie is intentionally treated as a not-found response.</p>
@@ -171,7 +172,23 @@ async function apiRequest(path, options = {}) {
 <p>Statuses are <code>queued</code>, <code>running</code>, <code>completed</code>, or <code>failed</code>. A failed fix includes an <code>errorMessage</code>. Refresh the finding or start a new scan if the UI needs updated observed state after a successful remediation.</p>
 </div>
 
-<h2>6. Status values and data notes</h2>
+<h2>6. AI review and chat</h2>
+<div class="keep">
+<h3>Send messages — <code>POST /api/v1/servers/{serverId}/ai</code></h3>
+<p>This is a synchronous request and requires the cookie for the path’s server. Send the user’s message or request for analysis; do not include scan IDs or scan results. The backend always adds Ares-specific guidance and automatically includes the latest finished scan for that server (completed, partial, or failed), if one exists. If there is no finished scan yet, it tells the AI that no scan data is available and not to infer the server’s configuration. The request accepts 1–50 messages, must include at least one <code>USER</code> message, and combined message content is limited to 30,000 characters.</p>
+<pre>{
+  "type": "REVIEW",
+  "messages": [
+    { "role": "USER", "content": "Analyze my server's latest security scan and explain what I should address first." }
+  ]
+}</pre>
+<p><code>type</code> is <code>REVIEW</code> or <code>CHAT</code>. Message <code>role</code> is <code>SYSTEM</code>, <code>USER</code>, or <code>ASSISTANT</code>; every message needs non-blank <code>content</code>. A <code>SYSTEM</code> message is additional instruction, not a way to bypass the service’s built-in behavior.</p>
+<p>Response: <code>200 OK</code>.</p>
+<pre>{ "content": "The SSH service is listening on all interfaces. Restrict access to trusted sources if it is not intended to be public." }</pre>
+<p>AI provider errors return <code>502 AI_PROVIDER_ERROR</code>; if the backend has no API key configured, it returns <code>503 AI_NOT_CONFIGURED</code>. Treat AI output as advisory and show it as generated content.</p>
+</div>
+
+<h2>7. Status values and data notes</h2>
 <table>
     <thead><tr><th>Field</th><th>Possible values / meaning</th></tr></thead>
     <tbody>
@@ -186,7 +203,7 @@ async function apiRequest(path, options = {}) {
 </table>
 <p>All identifiers are UUID strings. Empty collections are JSON arrays, not null. Optional/unset timestamps and error messages may be null. The check/fix type names are stable string identifiers, not enum ordinals.</p>
 
-<h2>7. Errors and frontend behavior</h2>
+<h2>8. Errors and frontend behavior</h2>
 <p>Most API errors use this JSON shape:</p>
 <pre>{ "code": "SERVER_OFFLINE", "message": "Server is not online in Systems Manager" }</pre>
 <table>
@@ -195,18 +212,21 @@ async function apiRequest(path, options = {}) {
     <tr><td>400 Bad Request</td><td><code>INVALID_REQUEST</code></td><td>Show validation message; do not retry unchanged input. Examples: unknown check, duplicate check type, unavailable fix type, malformed UUID/body.</td></tr>
     <tr><td>404 Not Found</td><td><code>NOT_FOUND</code></td><td>Resource may not exist, or the current browser cookie may not own it. Avoid revealing whether another server’s resource exists.</td></tr>
     <tr><td>409 Conflict</td><td><code>SERVER_OFFLINE</code>, <code>JOB_IN_PROGRESS</code></td><td>Explain that the server is offline/unverified or another scan/fix is active; allow refresh and retry after state changes.</td></tr>
+    <tr><td>502 Bad Gateway</td><td><code>AI_PROVIDER_ERROR</code>, <code>AI_EMPTY_RESPONSE</code></td><td>Explain the AI service is temporarily unavailable; retry only after user action.</td></tr>
+    <tr><td>503 Service Unavailable</td><td><code>AI_NOT_CONFIGURED</code></td><td>Tell the user the AI service is not configured; this requires backend setup, not a client retry.</td></tr>
     <tr><td>500 Internal Server Error</td><td><code>INTERNAL_ERROR</code></td><td>Show a generic failure and provide a safe retry action where appropriate.</td></tr>
     </tbody>
 </table>
 <p>Unauthenticated or non-owning requests are intentionally masked as <code>404 NOT_FOUND</code> by the access filter. Validation exceptions return <code>400</code>; unexpected failures return a generic <code>500</code>. A network error or non-JSON proxy response may not have this error shape, so the client should also handle an unreadable response body.</p>
 
-<h2>8. Recommended UI flow and integration checklist</h2>
+<h2>9. Recommended UI flow and integration checklist</h2>
 <ol>
     <li>Register a server; keep the server ID and display the one-time registration command and expiry securely.</li>
     <li>Wait for the operator to run the command on the target, then refresh <code>GET /api/v1/servers</code> until the server is online.</li>
     <li>Start a scan; store its scan ID for the current workflow and poll the scan endpoint until terminal.</li>
     <li>Render findings from the scan response; offer only the fix types in each finding’s <code>availableFixTypes</code>.</li>
     <li>After explicit confirmation, start a fix and poll its fix endpoint. Refresh the finding or rescan to show current machine state.</li>
+    <li>For AI review/chat, send the user’s message; the backend selects and adds the latest finished scan for that registered server automatically. Render returned <code>content</code> as advisory output.</li>
     <li>Use HTTPS and same-site routing; preserve browser cookies, never read them from JavaScript, and never place AWS credentials in frontend code.</li>
 </ol>
 <div class="banner"><strong>Operational constraints:</strong> one scan or fix at a time is allowed per server. The API currently exposes no cancel, delete, pagination, or idempotency-key endpoint. Do not automatically replay a scan/fix <code>POST</code> after a timeout; first determine whether the request was accepted.</div>
